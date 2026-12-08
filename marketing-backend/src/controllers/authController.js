@@ -327,9 +327,9 @@ export const sendVerificationLink = async (req, res) => {
     }
 
     const userRes = await pool.query(
-      "SELECT id, name, is_verified FROM users WHERE email=$1",
-      [normalizedEmail]
-    );
+  "SELECT id, name, is_email_verified FROM users WHERE email=$1",
+  [normalizedEmail]
+);
 
     if (userRes.rowCount === 0) {
       return res.status(400).json({ message: "User not found" });
@@ -337,7 +337,7 @@ export const sendVerificationLink = async (req, res) => {
 
     const user = userRes.rows[0];
 
-    if (user.is_verified) {
+    if (user.is_email_verified) {
       return res.status(400).json({ message: "Email already verified" });
     }
 
