@@ -51,19 +51,42 @@ export const registerUser = async (req, res) => {
 
     const verifyLink = `${process.env.FRONTEND_URL}/verify-email/${emailVerifyToken}`;
 
-    /* 📩 SEND VERIFICATION EMAIL */
-    await resend.emails.send({
-      from: FROM_EMAIL,
-      to: normalizedEmail,
-      subject: "Verify your email",
-      html: `
-        <h2>Email Verification</h2>
-        <p>Hello <b>${name}</b>,</p>
-        <p>Please verify your email:</p>
-        <a href="${verifyLink}">${verifyLink}</a>
-        <p>Admin approval is required after verification.</p>
-      `,
-    });
+console.log("Verification link:", verifyLink);
+
+const verificationResult = await resend.emails.send({
+  from: FROM_EMAIL,
+  to: normalizedEmail,
+  subject: "Verify your email - Marketing App",
+  html: `
+    <div style="font-family:Arial,sans-serif;padding:24px;">
+      <h2>Email Verification</h2>
+      <p>Hello <b>${name}</b>,</p>
+      <p>Thank you for registering with Marketing App.</p>
+      <p>Please click below to verify your email address.</p>
+
+      <a href="${verifyLink}"
+         style="display:inline-block;padding:12px 20px;
+         background:#16a34a;color:white;text-decoration:none;
+         border-radius:6px;">
+         Verify My Email
+      </a>
+
+      <p style="margin-top:20px;">
+        Admin approval is also required before you can log in.
+      </p>
+    </div>
+  `,
+});
+
+console.log(
+  "Verification email response:",
+  JSON.stringify(verificationResult, null, 2)
+);
+
+if (verificationResult.error) {
+  console.error("Verification email failed:", verificationResult.error);
+  throw new Error("Failed to send verification email");
+}
 
     /* 📩 NOTIFY ADMIN */
     await sendAdminApprovalMail({
