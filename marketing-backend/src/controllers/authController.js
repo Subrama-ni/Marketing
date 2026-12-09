@@ -1,3 +1,4 @@
+
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import crypto from "crypto";
@@ -5,23 +6,71 @@ import { Resend } from "resend";
 import pool from "../db.js";
 import { sendAdminApprovalMail } from "../utils/sendAdminApprovalMail.js";
 
-const JWT_SECRET = process.env.JWT_SECRET || "supersecretkey";
-
 /* ======================================================
-   📧 RESEND CLIENT
+   CONFIGURATION
 ====================================================== */
-const resend = new Resend(process.env.RESEND_API_KEY);
+
+const JWT_SECRET = process.env.JWT_SECRET || "supersecretkey";
 const FROM_EMAIL = process.env.FROM_EMAIL;
 
+const resend = new Resend(process.env.RESEND_API_KEY);
+
+const FRONTEND_URL = process.env.FRONTEND_URL?.replace(/\/+$/, "");
+
+const VERIFICATION_EXPIRY_HOURS = 24;
+const PASSWORD_RESET_EXPIRY_HOURS = 1;
+
 /* ======================================================
-   REGISTER (STEP 1)
+   COMMON EMAIL SENDER
 ====================================================== */
+
+const sendEmail = async ({ to, subject, html }) => {
+  if (!FROM_EMAIL) {
+    throw new Error("FROM_EMAIL is not configured");
+  }
+
+  const result = await resend.emails.send({
+    from: FROM_EMAIL,
+    to,
+    subject,
+    html,
+  });
+
+  console.log("Resend response:", JSON.stringify(result, null, 2));
+
+  if (result.error || !result.data?.id) {
+    throw new Error(
+      result.error?.message || "Email could not be submitted to Resend"
+    );
+  }
+
+  return result.data;
+};
+
+/* ======================================================
+   VERIFICATION TOKEN GENERATOR
+====================================================== */
+
+const generateVerificationToken = () => {
+  return crypto.randomBytes(32).toString("hex");
+};
+
+/* ======================================================
+   REGISTER USER
+====================================================== */
+
 export const registerUser = async (req, res) => {
   try {
     const { name, email, password, phone } = req.body;
 
-    if (!name?.trim() || !email?.trim() || !password?.trim()) {
-      return res.status(400).json({ message: "All fields are required" });
+    if (
+      !name?.trim() ||
+      !email?.trim() ||
+      !password?.trim()
+    ) {
+      return res.status(400).json({
+        message: "All fields are required",
+      });
     }
 
     const normalizedEmail = email.toLowerCase().trim();
@@ -32,141 +81,365 @@ export const registerUser = async (req, res) => {
     );
 
     if (existing.rowCount > 0) {
-      return res.status(400).json({ message: "Email already registered" });
+      return res.status(400).json({
+        message: "Email already registered",
+      });
+    }
+
+    if (!FRONTEND_URL) {
+      throw new Error("FRONTEND_URL is not configured");
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
-    const emailVerifyToken = crypto.randomBytes(32).toString("hex");
+
+    const emailVerifyToken = generateVerificationToken();
+
+    const emailVerifyExpiry = new Date(
+      Date.now() + VERIFICATION_EXPIRY_HOURS * 60 * 60 * 1000
+    );
+
+    /* ----------------------------------------------
+       CREATE USER
+    ---------------------------------------------- */
 
     const result = await pool.query(
       `
       INSERT INTO users
-        (name, email, password, phone, role, is_email_verified, is_approved, email_verify_token)
+      (
+        name,
+        email,
+        password,
+        phone,
+        role,
+        is_email_verified,
+        is_approved,
+        email_verify_token,
+        email_verify_expiry
+      )
       VALUES
-        ($1,$2,$3,$4,'user',FALSE,FALSE,$5)
+      ($1,$2,$3,$4,'user',FALSE,FALSE,$5,$6)
       RETURNING id
       `,
-      [name.trim(), normalizedEmail, hashedPassword, phone || null, emailVerifyToken]
+      [
+        name.trim(),
+        normalizedEmail,
+        hashedPassword,
+        phone || null,
+        emailVerifyToken,
+        emailVerifyExpiry,
+      ]
     );
 
-    const verifyLink = `${process.env.FRONTEND_URL}/verify-email/${emailVerifyToken}`;
+    const userId = result.rows[0].id;
 
-console.log("Verification link:", verifyLink);
+    /* ----------------------------------------------
+       SEND EMAIL VERIFICATION
+    ---------------------------------------------- */
 
-const verificationResult = await resend.emails.send({
-  from: FROM_EMAIL,
-  to: normalizedEmail,
-  subject: "Verify your email - Marketing App",
-  html: `
-    <div style="font-family:Arial,sans-serif;padding:24px;">
-      <h2>Email Verification</h2>
-      <p>Hello <b>${name}</b>,</p>
-      <p>Thank you for registering with Marketing App.</p>
-      <p>Please click below to verify your email address.</p>
+    const verifyLink =
+      `${FRONTEND_URL}/verify-email/${emailVerifyToken}`;
 
-      <a href="${verifyLink}"
-         style="display:inline-block;padding:12px 20px;
-         background:#16a34a;color:white;text-decoration:none;
-         border-radius:6px;">
-         Verify My Email
-      </a>
+    console.log("Verification link generated for:", normalizedEmail);
 
-      <p style="margin-top:20px;">
-        Admin approval is also required before you can log in.
-      </p>
-    </div>
-  `,
-});
+    try {
+      await sendEmail({
+        to: normalizedEmail,
+        subject: "Verify your email - Marketing App",
+        html: `
+          <div style="font-family:Arial,sans-serif;padding:24px;max-width:600px;margin:auto;">
 
-console.log(
-  "Verification email response:",
-  JSON.stringify(verificationResult, null, 2)
-);
+            <h2>Email Verification</h2>
 
-if (verificationResult.error) {
-  console.error("Verification email failed:", verificationResult.error);
-  throw new Error("Failed to send verification email");
-}
+            <p>Hello <b>${name.trim()}</b>,</p>
 
-    /* 📩 NOTIFY ADMIN */
-    await sendAdminApprovalMail({
-      id: result.rows[0].id,
-      name,
-      email: normalizedEmail,
-      phone,
-    });
+            <p>Thank you for registering with Marketing App.</p>
 
-    res.status(201).json({
+            <p>Please verify your email address using the button below.</p>
+
+            <a href="${verifyLink}"
+               style="
+                 display:inline-block;
+                 padding:12px 22px;
+                 background:#16a34a;
+                 color:white;
+                 text-decoration:none;
+                 border-radius:6px;
+                 font-weight:bold;
+               ">
+               Verify My Email
+            </a>
+
+            <p style="margin-top:20px;">
+              This verification link expires in 24 hours.
+            </p>
+
+            <p>
+              Admin approval is also required before you can log in.
+            </p>
+
+            <p style="font-size:12px;color:#777;">
+              If you did not create this account, you can ignore this email.
+            </p>
+
+          </div>
+        `,
+      });
+
+    } catch (emailError) {
+      console.error("Verification email failed:", emailError);
+
+      return res.status(502).json({
+        message: "Account created, but verification email could not be sent. Please request a new verification email.",
+        emailSent: false,
+      });
+    }
+
+    /* ----------------------------------------------
+       NOTIFY ADMIN
+    ---------------------------------------------- */
+
+    try {
+      await sendAdminApprovalMail({
+        id: userId,
+        name: name.trim(),
+        email: normalizedEmail,
+        phone,
+      });
+    } catch (adminEmailError) {
+      console.error(
+        "Admin notification email failed:",
+        adminEmailError
+      );
+    }
+
+    return res.status(201).json({
       message:
         "Registration successful. Please verify your email and wait for admin approval.",
+      emailSent: true,
     });
+
   } catch (err) {
-    console.error("❌ Register error:", err);
-    res.status(500).json({ message: "Server error" });
+    console.error("Register error:", err);
+
+    return res.status(500).json({
+      message: "Server error",
+    });
   }
 };
 
 /* ======================================================
-   EMAIL VERIFICATION (STEP 2)
+   VERIFY EMAIL
 ====================================================== */
+
 export const verifyEmail = async (req, res) => {
   try {
     const { token } = req.params;
 
+    if (!token) {
+      return res.status(400).json({
+        message: "Verification token is required",
+      });
+    }
+
     const userRes = await pool.query(
-      "SELECT id FROM users WHERE email_verify_token=$1",
+      `
+      SELECT id, is_email_verified
+      FROM users
+      WHERE email_verify_token=$1
+        AND email_verify_expiry > NOW()
+      `,
       [token]
     );
 
     if (userRes.rowCount === 0) {
-      return res.status(400).json({ message: "Invalid verification link" });
+      return res.status(400).json({
+        message: "Invalid or expired verification link",
+      });
+    }
+
+    const user = userRes.rows[0];
+
+    if (user.is_email_verified) {
+      return res.json({
+        message: "Email is already verified",
+      });
     }
 
     await pool.query(
       `
       UPDATE users
-      SET is_email_verified=TRUE,
-          email_verify_token=NULL
-      WHERE email_verify_token=$1
+      SET
+        is_email_verified=TRUE,
+        email_verify_token=NULL,
+        email_verify_expiry=NULL
+      WHERE id=$1
       `,
-      [token]
+      [user.id]
     );
 
-    res.json({
-      message: "Email verified successfully. Please wait for admin approval.",
+    return res.json({
+      message:
+        "Email verified successfully. Please wait for admin approval.",
     });
+
   } catch (err) {
-    console.error("❌ Verify email error:", err);
-    res.status(500).json({ message: "Server error" });
+    console.error("Verify email error:", err);
+
+    return res.status(500).json({
+      message: "Server error",
+    });
   }
 };
 
 /* ======================================================
-   LOGIN (STEP 4)
+   RESEND EMAIL VERIFICATION
 ====================================================== */
+
+export const sendVerificationLink = async (req, res) => {
+  try {
+    const normalizedEmail = req.body.email?.toLowerCase().trim();
+
+    if (!normalizedEmail) {
+      return res.status(400).json({
+        message: "Email is required",
+      });
+    }
+
+    if (!FRONTEND_URL) {
+      throw new Error("FRONTEND_URL is not configured");
+    }
+
+    const userRes = await pool.query(
+      `
+      SELECT id, name, email, is_email_verified
+      FROM users
+      WHERE email=$1
+      `,
+      [normalizedEmail]
+    );
+
+    if (userRes.rowCount === 0) {
+      return res.status(404).json({
+        message: "User not found",
+      });
+    }
+
+    const user = userRes.rows[0];
+
+    if (user.is_email_verified) {
+      return res.status(400).json({
+        message: "Email already verified",
+      });
+    }
+
+    const newToken = generateVerificationToken();
+
+    const expiry = new Date(
+      Date.now() + VERIFICATION_EXPIRY_HOURS * 60 * 60 * 1000
+    );
+
+    /* UPDATE TOKEN */
+
+    await pool.query(
+      `
+      UPDATE users
+      SET
+        email_verify_token=$1,
+        email_verify_expiry=$2
+      WHERE id=$3
+      `,
+      [newToken, expiry, user.id]
+    );
+
+    const verifyLink =
+      `${FRONTEND_URL}/verify-email/${newToken}`;
+
+    /* SEND VERIFICATION EMAIL */
+
+    await sendEmail({
+      to: user.email,
+      subject: "Verify your email - Marketing App",
+      html: `
+        <div style="font-family:Arial,sans-serif;padding:24px;">
+
+          <h2>Email Verification</h2>
+
+          <p>Hello <b>${user.name}</b>,</p>
+
+          <p>Please verify your email address.</p>
+
+          <a href="${verifyLink}"
+             style="
+               display:inline-block;
+               padding:12px 22px;
+               background:#16a34a;
+               color:white;
+               text-decoration:none;
+               border-radius:6px;
+             ">
+             Verify My Email
+          </a>
+
+          <p>This link expires in 24 hours.</p>
+
+        </div>
+      `,
+    });
+
+    return res.json({
+      message: "Verification email sent successfully",
+    });
+
+  } catch (err) {
+    console.error("Resend verification error:", err);
+
+    return res.status(500).json({
+      message: "Unable to send verification email. Please try again.",
+    });
+  }
+};
+
+/* ======================================================
+   LOGIN USER
+====================================================== */
+
 export const loginUser = async (req, res) => {
   try {
     const { email, password } = req.body;
 
     if (!email?.trim() || !password?.trim()) {
-      return res.status(400).json({ message: "Email & password required" });
+      return res.status(400).json({
+        message: "Email & password required",
+      });
     }
+
+    const normalizedEmail = email.toLowerCase().trim();
 
     const userRes = await pool.query(
       "SELECT * FROM users WHERE email=$1",
-      [email.toLowerCase().trim()]
+      [normalizedEmail]
     );
 
     if (userRes.rowCount === 0) {
-      return res.status(400).json({ message: "User not found" });
+      return res.status(400).json({
+        message: "User not found",
+      });
     }
 
     const user = userRes.rows[0];
 
-    const match = await bcrypt.compare(password, user.password);
+    const match = await bcrypt.compare(
+      password,
+      user.password
+    );
+
     if (!match) {
-      return res.status(400).json({ message: "Invalid credentials" });
+      return res.status(400).json({
+        message: "Invalid credentials",
+      });
     }
+
+    /* EMAIL VERIFICATION CHECK */
 
     if (!user.is_email_verified) {
       return res.status(403).json({
@@ -174,19 +447,29 @@ export const loginUser = async (req, res) => {
       });
     }
 
+    /* ADMIN APPROVAL CHECK */
+
     if (!user.is_approved) {
       return res.status(403).json({
         message: "Your account is pending admin approval",
       });
     }
 
+    /* GENERATE JWT */
+
     const token = jwt.sign(
-      { id: user.id, email: user.email, role: user.role },
+      {
+        id: user.id,
+        email: user.email,
+        role: user.role,
+      },
       JWT_SECRET,
-      { expiresIn: "7d" }
+      {
+        expiresIn: "7d",
+      }
     );
 
-    res.json({
+    return res.json({
       message: "Login successful",
       token,
       user: {
@@ -196,22 +479,29 @@ export const loginUser = async (req, res) => {
         role: user.role,
       },
     });
+
   } catch (err) {
-    console.error("❌ Login error:", err);
-    res.status(500).json({ message: "Server error" });
+    console.error("Login error:", err);
+
+    return res.status(500).json({
+      message: "Server error",
+    });
   }
 };
 
 /* ======================================================
-   FORGOT PASSWORD  (SOLUTION B – EmailJS)
+   FORGOT PASSWORD
+   EMAILJS FLOW - PRESERVED
 ====================================================== */
+
 export const forgotPassword = async (req, res) => {
   try {
-    const { email } = req.body;
-    const normalizedEmail = email?.toLowerCase().trim();
+    const normalizedEmail = req.body.email?.toLowerCase().trim();
 
     if (!normalizedEmail) {
-      return res.status(400).json({ message: "Email is required" });
+      return res.status(400).json({
+        message: "Email is required",
+      });
     }
 
     const userRes = await pool.query(
@@ -220,176 +510,111 @@ export const forgotPassword = async (req, res) => {
     );
 
     if (userRes.rowCount === 0) {
-      return res.status(400).json({ message: "User not found" });
+      return res.status(400).json({
+        message: "User not found",
+      });
     }
 
     const user = userRes.rows[0];
 
-    // 1️⃣ Generate secure reset token
     const resetToken = crypto.randomBytes(32).toString("hex");
-    const expiry = new Date(Date.now() + 60 * 60 * 1000); // 1 hour
 
-    // 2️⃣ Store token & expiry
+    const expiry = new Date(
+      Date.now() + PASSWORD_RESET_EXPIRY_HOURS * 60 * 60 * 1000
+    );
+
     await pool.query(
-      "UPDATE users SET reset_token=$1, reset_token_expiry=$2 WHERE id=$3",
+      `
+      UPDATE users
+      SET reset_token=$1,
+          reset_token_expiry=$2
+      WHERE id=$3
+      `,
       [resetToken, expiry, user.id]
     );
 
-    // 3️⃣ Build reset link (frontend page)
-    const resetLink = `${process.env.FRONTEND_URL}/reset-password/${resetToken}`;
+    const resetLink =
+      `${FRONTEND_URL}/reset-password/${resetToken}`;
 
-    // ❌ DO NOT SEND EMAIL HERE
-    // ✅ FRONTEND (EmailJS) WILL SEND IT
+    // Frontend EmailJS sends the reset email.
 
-    // 4️⃣ Return link to frontend
-    res.json({
+    return res.json({
       resetLink,
       name: user.name,
     });
 
   } catch (err) {
-    console.error("❌ Forgot password error:", err);
-    res.status(500).json({ message: "Server error" });
+    console.error("Forgot password error:", err);
+
+    return res.status(500).json({
+      message: "Server error",
+    });
   }
 };
-
 
 /* ======================================================
    RESET PASSWORD
 ====================================================== */
+
 export const resetPassword = async (req, res) => {
   try {
     const { token, newPassword } = req.body;
 
+    if (!token || !newPassword?.trim()) {
+      return res.status(400).json({
+        message: "Token and new password are required",
+      });
+    }
+
     const userRes = await pool.query(
-      "SELECT id FROM users WHERE reset_token=$1 AND reset_token_expiry > NOW()",
+      `
+      SELECT id
+      FROM users
+      WHERE reset_token=$1
+        AND reset_token_expiry > NOW()
+      `,
       [token]
     );
 
     if (userRes.rowCount === 0) {
-      return res.status(400).json({ message: "Invalid or expired token" });
+      return res.status(400).json({
+        message: "Invalid or expired token",
+      });
     }
 
-    const hashed = await bcrypt.hash(newPassword, 10);
+    const hashedPassword = await bcrypt.hash(
+      newPassword,
+      10
+    );
 
     await pool.query(
       `
       UPDATE users
-      SET password=$1, reset_token=NULL, reset_token_expiry=NULL
+      SET
+        password=$1,
+        reset_token=NULL,
+        reset_token_expiry=NULL
       WHERE id=$2
       `,
-      [hashed, userRes.rows[0].id]
+      [hashedPassword, userRes.rows[0].id]
     );
 
-    res.json({ message: "Password reset successful" });
+    return res.json({
+      message: "Password reset successful",
+    });
+
   } catch (err) {
-    console.error("❌ Reset password error:", err);
-    res.status(500).json({ message: "Server error" });
+    console.error("Reset password error:", err);
+
+    return res.status(500).json({
+      message: "Server error",
+    });
   }
 };
 
 /* ======================================================
-   🔁 RESEND EMAIL VERIFICATION
+   BACKWARD-COMPATIBLE EXPORT
 ====================================================== */
-export const resendVerificationEmail = async (req, res) => {
-  try {
-    const { email } = req.body;
-    const normalizedEmail = email?.toLowerCase().trim();
 
-    const userRes = await pool.query(
-      "SELECT id, name, email, is_email_verified FROM users WHERE email=$1",
-      [normalizedEmail]
-    );
-
-    if (userRes.rowCount === 0) {
-      return res.status(400).json({ message: "User not found" });
-    }
-
-    const user = userRes.rows[0];
-
-    if (user.is_email_verified) {
-      return res.status(400).json({ message: "Email already verified" });
-    }
-
-    const newToken = crypto.randomBytes(32).toString("hex");
-
-    await pool.query(
-      "UPDATE users SET email_verify_token=$1 WHERE id=$2",
-      [newToken, user.id]
-    );
-
-    const verifyLink = `${process.env.FRONTEND_URL}/verify-email/${newToken}`;
-
-    await resend.emails.send({
-      from: FROM_EMAIL,
-      to: user.email,
-      subject: "Verify your email",
-      html: `
-        <p>Hello <b>${user.name}</b>,</p>
-        <p>Verify your email:</p>
-        <a href="${verifyLink}">${verifyLink}</a>
-      `,
-    });
-
-    res.json({ message: "Verification email resent successfully" });
-  } catch (err) {
-    console.error("❌ Resend verification error:", err);
-    res.status(500).json({ message: "Server error" });
-  }
-};
-/* ======================================================
-   EMAIL VERIFICATION (SOLUTION B – EmailJS)
-====================================================== */
-export const sendVerificationLink = async (req, res) => {
-  try {
-    const { email } = req.body;
-    const normalizedEmail = email?.toLowerCase().trim();
-
-    if (!normalizedEmail) {
-      return res.status(400).json({ message: "Email is required" });
-    }
-
-    const userRes = await pool.query(
-  "SELECT id, name, is_email_verified FROM users WHERE email=$1",
-  [normalizedEmail]
-);
-
-    if (userRes.rowCount === 0) {
-      return res.status(400).json({ message: "User not found" });
-    }
-
-    const user = userRes.rows[0];
-
-    if (user.is_email_verified) {
-      return res.status(400).json({ message: "Email already verified" });
-    }
-
-    // 1️⃣ Generate verification token
-    const verifyToken = crypto.randomBytes(32).toString("hex");
-    const expiry = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24 hours
-
-    // 2️⃣ Store token + expiry
-    await pool.query(
-      `UPDATE users 
-       SET email_verify_token=$1, email_verify_expiry=$2 
-       WHERE id=$3`,
-      [verifyToken, expiry, user.id]
-    );
-
-    // 3️⃣ Create verification link (frontend)
-    const verifyLink = `${process.env.FRONTEND_URL}/verify-email/${verifyToken}`;
-
-    // ❌ DO NOT SEND EMAIL HERE
-    // ✅ FRONTEND (EmailJS) WILL SEND IT
-
-    // 4️⃣ Return link to frontend
-    res.json({
-      verifyLink,
-      name: user.name,
-    });
-
-  } catch (err) {
-    console.error("❌ Email verification error:", err);
-    res.status(500).json({ message: "Server error" });
-  }
-};
+// Keep this export in case another existing module imports it.
+export const resendVerificationEmail = sendVerificationLink;
