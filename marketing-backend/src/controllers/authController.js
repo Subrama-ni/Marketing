@@ -2,7 +2,8 @@
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import crypto from "crypto";
-import { Resend } from "resend";
+import nodemailer from "nodemailer";
+
 import pool from "../db.js";
 import { sendAdminApprovalMail } from "../utils/sendAdminApprovalMail.js";
 
@@ -11,9 +12,9 @@ import { sendAdminApprovalMail } from "../utils/sendAdminApprovalMail.js";
 ====================================================== */
 
 const JWT_SECRET = process.env.JWT_SECRET || "supersecretkey";
-const FROM_EMAIL = process.env.FROM_EMAIL;
 
-const resend = new Resend(process.env.RESEND_API_KEY);
+const EMAIL_USER = process.env.EMAIL_USER;
+const EMAIL_PASS = process.env.EMAIL_PASS;
 
 const FRONTEND_URL = process.env.FRONTEND_URL?.replace(/\/+$/, "");
 
@@ -21,34 +22,48 @@ const VERIFICATION_EXPIRY_HOURS = 24;
 const PASSWORD_RESET_EXPIRY_HOURS = 1;
 
 /* ======================================================
+   GMAIL SMTP TRANSPORTER
+====================================================== */
+
+const transporter = nodemailer.createTransport({
+  service: "gmail",
+  auth: {
+    user: EMAIL_USER,
+    pass: EMAIL_PASS?.replace(/\s/g, ""),
+  },
+});
+
+/* ======================================================
    COMMON EMAIL SENDER
 ====================================================== */
 
 const sendEmail = async ({ to, subject, html }) => {
-  if (!FROM_EMAIL) {
-    throw new Error("FROM_EMAIL is not configured");
+  if (!EMAIL_USER || !EMAIL_PASS) {
+    throw new Error("EMAIL_USER or EMAIL_PASS is not configured");
   }
 
-  const result = await resend.emails.send({
-    from: FROM_EMAIL,
+  const result = await transporter.sendMail({
+    from: `"Marketing Platform" <${EMAIL_USER}>`,
     to,
     subject,
     html,
   });
 
-  console.log("Resend response:", JSON.stringify(result, null, 2));
+  console.log("Email accepted by SMTP:", {
+    messageId: result.messageId,
+    accepted: result.accepted,
+    rejected: result.rejected,
+  });
 
-  if (result.error || !result.data?.id) {
-    throw new Error(
-      result.error?.message || "Email could not be submitted to Resend"
-    );
+  if (result.rejected?.length) {
+    throw new Error("Email was rejected by the SMTP server");
   }
 
-  return result.data;
+  return result;
 };
 
 /* ======================================================
-   VERIFICATION TOKEN GENERATOR
+   TOKEN GENERATOR
 ====================================================== */
 
 const generateVerificationToken = () => {
@@ -63,17 +78,17 @@ export const registerUser = async (req, res) => {
   try {
     const { name, email, password, phone } = req.body;
 
-    if (
-      !name?.trim() ||
-      !email?.trim() ||
-      !password?.trim()
-    ) {
+    if (!name?.trim() || !email?.trim() || !password?.trim()) {
       return res.status(400).json({
         message: "All fields are required",
       });
     }
 
     const normalizedEmail = email.toLowerCase().trim();
+
+    if (!FRONTEND_URL) {
+      throw new Error("FRONTEND_URL is not configured");
+    }
 
     const existing = await pool.query(
       "SELECT id FROM users WHERE email=$1",
@@ -86,10 +101,6 @@ export const registerUser = async (req, res) => {
       });
     }
 
-    if (!FRONTEND_URL) {
-      throw new Error("FRONTEND_URL is not configured");
-    }
-
     const hashedPassword = await bcrypt.hash(password, 10);
 
     const emailVerifyToken = generateVerificationToken();
@@ -98,9 +109,7 @@ export const registerUser = async (req, res) => {
       Date.now() + VERIFICATION_EXPIRY_HOURS * 60 * 60 * 1000
     );
 
-    /* ----------------------------------------------
-       CREATE USER
-    ---------------------------------------------- */
+    /* CREATE USER */
 
     const result = await pool.query(
       `
@@ -132,19 +141,15 @@ export const registerUser = async (req, res) => {
 
     const userId = result.rows[0].id;
 
-    /* ----------------------------------------------
-       SEND EMAIL VERIFICATION
-    ---------------------------------------------- */
+    /* SEND VERIFICATION EMAIL */
 
     const verifyLink =
       `${FRONTEND_URL}/verify-email/${emailVerifyToken}`;
 
-    console.log("Verification link generated for:", normalizedEmail);
-
     try {
       await sendEmail({
         to: normalizedEmail,
-        subject: "Verify your email - Marketing App",
+        subject: "Verify your email - Marketing Platform",
         html: `
           <div style="font-family:Arial,sans-serif;padding:24px;max-width:600px;margin:auto;">
 
@@ -152,7 +157,7 @@ export const registerUser = async (req, res) => {
 
             <p>Hello <b>${name.trim()}</b>,</p>
 
-            <p>Thank you for registering with Marketing App.</p>
+            <p>Thank you for registering with Marketing Platform.</p>
 
             <p>Please verify your email address using the button below.</p>
 
@@ -178,32 +183,30 @@ export const registerUser = async (req, res) => {
             </p>
 
             <p style="font-size:12px;color:#777;">
-              If you did not create this account, you can ignore this email.
+              If you did not create this account, ignore this email.
             </p>
 
           </div>
         `,
       });
-
     } catch (emailError) {
       console.error("Verification email failed:", emailError);
 
       return res.status(502).json({
-        message: "Account created, but verification email could not be sent. Please request a new verification email.",
+        message:
+          "Account created, but verification email could not be sent. Please request a new verification email.",
         emailSent: false,
       });
     }
 
-    /* ----------------------------------------------
-       NOTIFY ADMIN
-    ---------------------------------------------- */
+    /* SEND ADMIN APPROVAL EMAIL */
 
     try {
       await sendAdminApprovalMail({
         id: userId,
         name: name.trim(),
         email: normalizedEmail,
-        phone,
+        phone: phone || null,
       });
     } catch (adminEmailError) {
       console.error(
@@ -243,7 +246,7 @@ export const verifyEmail = async (req, res) => {
 
     const userRes = await pool.query(
       `
-      SELECT id, is_email_verified
+      SELECT id
       FROM users
       WHERE email_verify_token=$1
         AND email_verify_expiry > NOW()
@@ -257,14 +260,6 @@ export const verifyEmail = async (req, res) => {
       });
     }
 
-    const user = userRes.rows[0];
-
-    if (user.is_email_verified) {
-      return res.json({
-        message: "Email is already verified",
-      });
-    }
-
     await pool.query(
       `
       UPDATE users
@@ -274,7 +269,7 @@ export const verifyEmail = async (req, res) => {
         email_verify_expiry=NULL
       WHERE id=$1
       `,
-      [user.id]
+      [userRes.rows[0].id]
     );
 
     return res.json({
@@ -292,7 +287,7 @@ export const verifyEmail = async (req, res) => {
 };
 
 /* ======================================================
-   RESEND EMAIL VERIFICATION
+   RESEND VERIFICATION EMAIL
 ====================================================== */
 
 export const sendVerificationLink = async (req, res) => {
@@ -338,8 +333,6 @@ export const sendVerificationLink = async (req, res) => {
       Date.now() + VERIFICATION_EXPIRY_HOURS * 60 * 60 * 1000
     );
 
-    /* UPDATE TOKEN */
-
     await pool.query(
       `
       UPDATE users
@@ -354,11 +347,9 @@ export const sendVerificationLink = async (req, res) => {
     const verifyLink =
       `${FRONTEND_URL}/verify-email/${newToken}`;
 
-    /* SEND VERIFICATION EMAIL */
-
     await sendEmail({
       to: user.email,
-      subject: "Verify your email - Marketing App",
+      subject: "Verify your email - Marketing Platform",
       html: `
         <div style="font-family:Arial,sans-serif;padding:24px;">
 
@@ -380,7 +371,7 @@ export const sendVerificationLink = async (req, res) => {
              Verify My Email
           </a>
 
-          <p>This link expires in 24 hours.</p>
+          <p>This verification link expires in 24 hours.</p>
 
         </div>
       `,
@@ -439,23 +430,17 @@ export const loginUser = async (req, res) => {
       });
     }
 
-    /* EMAIL VERIFICATION CHECK */
-
     if (!user.is_email_verified) {
       return res.status(403).json({
         message: "Please verify your email before logging in",
       });
     }
 
-    /* ADMIN APPROVAL CHECK */
-
     if (!user.is_approved) {
       return res.status(403).json({
         message: "Your account is pending admin approval",
       });
     }
-
-    /* GENERATE JWT */
 
     const token = jwt.sign(
       {
@@ -491,7 +476,7 @@ export const loginUser = async (req, res) => {
 
 /* ======================================================
    FORGOT PASSWORD
-   EMAILJS FLOW - PRESERVED
+   EXISTING EMAILJS FLOW PRESERVED
 ====================================================== */
 
 export const forgotPassword = async (req, res) => {
@@ -502,6 +487,10 @@ export const forgotPassword = async (req, res) => {
       return res.status(400).json({
         message: "Email is required",
       });
+    }
+
+    if (!FRONTEND_URL) {
+      throw new Error("FRONTEND_URL is not configured");
     }
 
     const userRes = await pool.query(
@@ -535,8 +524,6 @@ export const forgotPassword = async (req, res) => {
 
     const resetLink =
       `${FRONTEND_URL}/reset-password/${resetToken}`;
-
-    // Frontend EmailJS sends the reset email.
 
     return res.json({
       resetLink,
@@ -612,9 +599,6 @@ export const resetPassword = async (req, res) => {
   }
 };
 
-/* ======================================================
-   BACKWARD-COMPATIBLE EXPORT
-====================================================== */
+/* BACKWARD-COMPATIBLE EXPORT */
 
-// Keep this export in case another existing module imports it.
 export const resendVerificationEmail = sendVerificationLink;
