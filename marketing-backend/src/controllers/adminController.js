@@ -182,6 +182,3 @@ export const rejectUser = async (req, res) => {
     });
   }
 };
-({ message: "Server error" });
-  }
-};
