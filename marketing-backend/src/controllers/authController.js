@@ -2,10 +2,10 @@
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import crypto from "crypto";
-import nodemailer from "nodemailer";
 
 import pool from "../db.js";
 import { sendAdminApprovalMail } from "../utils/sendAdminApprovalMail.js";
+import { sendGmailEmail } from "../utils/gmailClient.js";
 
 /* ======================================================
    CONFIGURATION
@@ -14,7 +14,6 @@ import { sendAdminApprovalMail } from "../utils/sendAdminApprovalMail.js";
 const JWT_SECRET = process.env.JWT_SECRET || "supersecretkey";
 
 const EMAIL_USER = process.env.EMAIL_USER;
-const EMAIL_PASS = process.env.EMAIL_PASS;
 
 const FRONTEND_URL = process.env.FRONTEND_URL?.replace(/\/+$/, "");
 
@@ -22,49 +21,20 @@ const VERIFICATION_EXPIRY_HOURS = 24;
 const PASSWORD_RESET_EXPIRY_HOURS = 1;
 
 /* ======================================================
-   GMAIL SMTP TRANSPORTER
+   COMMON EMAIL SENDER - GMAIL API
 ====================================================== */
 
-const transporter = nodemailer.createTransport({
-  host: "smtp.gmail.com",
-  port: 465,
-  secure: true,
-  connectionTimeout: 30000,
-  greetingTimeout: 30000,
-  socketTimeout: 60000,
-  auth: {
-    user: EMAIL_USER,
-    pass: EMAIL_PASS?.replace(/\s/g, ""),
-  },
-});
-
-/* ======================================================
-   COMMON EMAIL SENDER
-====================================================== */
-
-const sendEmail = async ({ to, subject, html }) => {
-  if (!EMAIL_USER || !EMAIL_PASS) {
-    throw new Error("EMAIL_USER or EMAIL_PASS is not configured");
+const sendEmail = async ({ to, subject, html, text }) => {
+  if (!EMAIL_USER) {
+    throw new Error("EMAIL_USER is not configured");
   }
 
-  const result = await transporter.sendMail({
-    from: `"Marketing Platform" <${EMAIL_USER}>`,
+  return await sendGmailEmail({
     to,
     subject,
     html,
+    text,
   });
-
-  console.log("Email accepted by SMTP:", {
-    messageId: result.messageId,
-    accepted: result.accepted,
-    rejected: result.rejected,
-  });
-
-  if (result.rejected?.length) {
-    throw new Error("Email was rejected by the SMTP server");
-  }
-
-  return result;
 };
 
 /* ======================================================
