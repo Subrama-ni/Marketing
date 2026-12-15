@@ -7,6 +7,7 @@ import pool from "./db.js";
 import customerRoutes from "./routes/customerRoutes.js";
 import entryRoutes from "./routes/entryRoutes.js";
 import paymentRoutes from "./routes/paymentRoutes.js";
+import googleAuthRoutes from "./routes/googleAuthRoutes.js";
 import authRoutes from "./routes/authRoutes.js";
 import settingsRoutes from "./routes/settingsRoutes.js";
 import adminRoutes from "./routes/adminRoutes.js";
@@ -34,7 +35,7 @@ const allowedOrigins = [
   "http://localhost:3001",
   "https://marketing-platform-9ua2.onrender.com",
 ];
-
+app.use("/api/google-auth", googleAuthRoutes);
 app.use(
   cors({
     origin: (origin, callback) => {
